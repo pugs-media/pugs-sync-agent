@@ -20,6 +20,7 @@
 'use strict'
 
 const { appleDateToISO } = require('./appledate')
+const { rowText } = require('./attributed-body')
 
 // chat.db's group_concat(handle, char(31)) joins participant handles with the
 // ASCII Unit Separator (0x1F). It can't collide with phone/email content, so we
@@ -51,7 +52,9 @@ function normalizeRow(r) {
   return {
     rowid: r.rowid,
     guid: r.guid,
-    text: r.text,
+    // Words come from the text column, or from attributedBody when macOS left
+    // text NULL. The blob itself never leaves the Mac.
+    text: rowText(r),
     sent_at: appleDateToISO(r.date),
     is_from_me: r.is_from_me ? 1 : 0,
     handle: r.handle,
@@ -84,7 +87,9 @@ function normalizeRow(r) {
  * @returns {object[]} normalized, shippable rows
  */
 function normalizeRows(rows) {
-  return rows.map(normalizeRow).filter(r => r.sent_at && (r.handle || r.is_from_me))
+  // A row with no readable words (a picture alone, an undecodable blob) is
+  // dropped: the cloud skips empty messages anyway.
+  return rows.map(normalizeRow).filter(r => r.sent_at && r.text && (r.handle || r.is_from_me))
 }
 
 module.exports = { PARTICIPANT_SEPARATOR, parseParticipants, normalizeRow, normalizeRows }

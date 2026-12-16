@@ -1980,3 +1980,58 @@ test('fetchOrCachedProspects: logs a warning (not a crash) when state save fails
 
   fs.unlinkSync(statePath)
 })
+
+// ── queryNewMessages: words stored only in attributedBody ────────────────────
+{
+  const { blob } = require('./attributed-body.fixture')
+  const mk = () => {
+    const db = new Database(':memory:')
+    db.exec(`
+      CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB, date INTEGER DEFAULT 1, is_from_me INTEGER DEFAULT 0, service TEXT DEFAULT 'iMessage', account TEXT, handle_id INTEGER);
+      CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+      CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, display_name TEXT);
+      CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+      CREATE TABLE chat_handle_join  (chat_id INTEGER, handle_id  INTEGER);
+      INSERT INTO handle VALUES (1, '+14135550100');
+      INSERT INTO chat VALUES (1, 'iMessage;-;+14135550100', null);
+      INSERT INTO chat_handle_join VALUES (1, 1);
+    `)
+    const ins = db.prepare('INSERT INTO message (ROWID, guid, text, attributedBody, handle_id) VALUES (?, ?, ?, ?, 1)')
+    ins.run(1, 'col-text', 'in the column', null)
+    ins.run(2, 'blob-only', null, blob('only in the blob'))
+    ins.run(3, 'neither', null, null)
+    ins.run(4, 'blob-only-2', '', blob('second blob'))
+    ins.run(5, 'col-text-2', 'later column', null)
+    for (let i = 1; i <= 5; i++) db.prepare('INSERT INTO chat_message_join VALUES (1, ?)').run(i)
+    return db
+  }
+  test('queryNewMessages: returns blob-only rows alongside text rows, skips rows with neither', () => {
+    const db = mk()
+    const rows = queryNewMessages(db, 0, 100)
+    assert.deepEqual(rows.map(r => r.guid), ['col-text', 'blob-only', 'blob-only-2', 'col-text-2'])
+    assert.ok(Buffer.isBuffer(rows[1].attributedBody))
+    db.close()
+  })
+  test('queryNewMessages: catch-up mode returns only blob-only rows at or below maxRowid', () => {
+    const db = mk()
+    db.prepare("INSERT INTO message (ROWID, guid, text, attributedBody, handle_id) VALUES (6, 'blob-above', null, ?, 1)").run(blob('above the bound'))
+    db.prepare('INSERT INTO chat_message_join VALUES (1, 6)').run()
+    assert.deepEqual(queryNewMessages(db, 0, 100, { textlessOnly: true, maxRowid: 5 }).map(r => r.guid), ['blob-only', 'blob-only-2'])
+    assert.deepEqual(queryNewMessages(db, 2, 100, { textlessOnly: true, maxRowid: 5 }).map(r => r.guid), ['blob-only-2'])
+    db.close()
+  })
+  test('queryNewMessages: catch-up mode is empty on a schema with no attributedBody column', () => {
+    const db = new Database(':memory:')
+    db.exec(`
+      CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, date INTEGER DEFAULT 1, is_from_me INTEGER DEFAULT 0, service TEXT, account TEXT, handle_id INTEGER);
+      CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+      CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, display_name TEXT);
+      CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+      CREATE TABLE chat_handle_join  (chat_id INTEGER, handle_id  INTEGER);
+      INSERT INTO handle VALUES (1, 'a'); INSERT INTO chat VALUES (1, 'c', null); INSERT INTO chat_handle_join VALUES (1, 1);
+      INSERT INTO message VALUES (1, 'g', null, 1, 0, 'iMessage', null, 1); INSERT INTO chat_message_join VALUES (1, 1);
+    `)
+    assert.deepEqual(queryNewMessages(db, 0, 100, { textlessOnly: true, maxRowid: 5 }), [])
+    db.close()
+  })
+}

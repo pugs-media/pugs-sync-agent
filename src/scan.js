@@ -19,6 +19,7 @@ const { syncContacts } = require('./contacts')
 const { filterMessages } = require('./filter')
 const { snapshotSqlite, cleanupSnapshot } = require('./snapshot')
 const { normalizeRows } = require('./payload')
+const { planTextBackfill } = require('./text-backfill')
 const { loadState, saveState } = require('./state')
 const { fetchWithTimeout } = require('./fetch-timeout')
 const { reportHealth } = require('./health-report')
@@ -459,7 +460,21 @@ function detectAndRecoverRowidReset(db, lastRowid, { _now = Date.now } = {}) {
  * @param {number} batchSize   maximum rows to return (LIMIT)
  * @returns {object[]} raw chat.db rows
  */
-function queryNewMessages(db, lastRowid, batchSize) {
+function queryNewMessages(db, lastRowid, batchSize, opts = {}) {
+  // Newer macOS keeps the words in message.attributedBody and leaves text NULL.
+  // Requiring a non-empty text column skipped those messages entirely (found
+  // 2026-12-16). Read the blob too; payload.js decodes it. Older schemas (and
+  // the test fixtures) have no such column, so check before selecting it.
+  const hasAttr = db.prepare('PRAGMA table_info(message)').all().some(c => c.name === 'attributedBody')
+  const attrSelect = hasAttr ? 'm.attributedBody AS attributedBody,' : ''
+  const hasText = "(m.text IS NOT NULL AND m.text != '')"
+  // opts.textlessOnly + opts.maxRowid: the one-time catch-up over rows the old
+  // query skipped (ROWID at or below the cursor, words only in the blob).
+  let textWhere
+  if (opts.textlessOnly) textWhere = hasAttr ? `NOT ${hasText} AND m.attributedBody IS NOT NULL` : '0'
+  else textWhere = hasAttr ? `(${hasText} OR m.attributedBody IS NOT NULL)` : hasText
+  const upper = Number.isInteger(opts.maxRowid) ? 'AND m.ROWID <= ?' : ''
+  const params = Number.isInteger(opts.maxRowid) ? [lastRowid, opts.maxRowid, batchSize] : [lastRowid, batchSize]
   return db.prepare(`
     WITH chat_participant_counts AS (
       SELECT chat_id, COUNT(*) AS participant_count
@@ -475,6 +490,7 @@ function queryNewMessages(db, lastRowid, batchSize) {
       m.ROWID         AS rowid,
       m.guid          AS guid,
       m.text          AS text,
+      ${attrSelect}
       m.date          AS date,
       m.is_from_me    AS is_from_me,
       m.service       AS service,
@@ -495,11 +511,11 @@ function queryNewMessages(db, lastRowid, batchSize) {
     JOIN chat_participant_counts cpc ON cpc.chat_id = fc.chat_id
     JOIN chat c ON c.ROWID = fc.chat_id
     WHERE m.ROWID > ?
-      AND m.text IS NOT NULL
-      AND m.text != ''
+      ${upper}
+      AND ${textWhere}
     ORDER BY m.ROWID ASC
     LIMIT ?
-  `).all(lastRowid, batchSize)
+  `).all(...params)
 }
 
 /**
@@ -545,6 +561,7 @@ async function main() {
 
   const state = loadState(STATE_PATH)
   let cutoffRowid = state.last_rowid || 0
+  const cursorAtStart = cutoffRowid
   let newDraftsThisRun = 0  // populated from /api/import/imessage response, used to trigger contacts sync
   let messageCount = 0  // track messages sent for health reporting
 
@@ -730,6 +747,46 @@ async function main() {
     }
     } // end if (filteredPayload.length > 0)
     } // end else (rows.length > 0)
+
+    // One-time catch-up for messages the old query skipped (words stored only
+    // in attributedBody). Runs a batch per scan until it reaches the cursor the
+    // fix started from. Never fatal: a failure here must not stop live scanning,
+    // and the cursor only moves after the cloud accepted the batch.
+    try {
+      const cur = loadState(STATE_PATH)
+      const plan = planTextBackfill(cur.text_backfill, {
+        cursorAtStart,
+        firstRowidInWindow: () => {
+          const cutoffAppleNs = (Date.now() - INITIAL_BACKFILL_DAYS * 86400000 - 978307200000) * 1e6
+          const r = db.prepare('SELECT ROWID FROM message WHERE date >= ? ORDER BY ROWID ASC LIMIT 1').get(cutoffAppleNs)
+          return r ? r.ROWID : null
+        },
+      })
+      if (plan.init) console.log(`Text catch-up: starting at ROWID ${plan.state.cursor}, ends at ${plan.state.end}`)
+      let bf = plan.state
+      if (!bf.done) {
+        const bfRows = queryNewMessages(db, bf.cursor, BATCH_SIZE, { textlessOnly: true, maxRowid: bf.end })
+        let shipped = 0
+        if (bfRows.length) {
+          const { kept } = filterMessages(normalizeRows(bfRows), { prospects, expectedAppleId: EXPECTED_APPLE_ID })
+          if (kept.length) {
+            const resp = await postToWebhook({ messages: kept })
+            console.log(`Text catch-up: posted ${kept.length} of ${bfRows.length} rows: ${(await resp.text()).slice(0, 200)}`)
+            shipped = kept.length
+          }
+        }
+        bf = bfRows.length < BATCH_SIZE
+          ? { ...bf, cursor: bf.end, done: true, shipped: (bf.shipped || 0) + shipped, finished_at: new Date().toISOString() }
+          : { ...bf, cursor: bfRows[bfRows.length - 1].rowid, shipped: (bf.shipped || 0) + shipped }
+        if (bf.done) console.log(`Text catch-up: finished, ${bf.shipped} messages recovered`)
+        messageCount += shipped
+      }
+      if (plan.init || bf !== plan.state) saveState(STATE_PATH, { ...loadState(STATE_PATH), text_backfill: bf })
+    } catch (e) {
+      const msg = `Text catch-up failed (live scan unaffected, will retry next run): ${e.message}`
+      console.error(msg)
+      await reportHealth('scanner', 'error', { errorMessage: msg })
+    }
   } finally {
     snapshotCleaned = true  // prevent exit handler from double-running
     if (db) db.close()
