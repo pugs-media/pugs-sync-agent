@@ -153,3 +153,21 @@ test('normalizeRows: a truthy non-1 is_from_me still keeps a handle-less outboun
 test('normalizeRows: empty input yields empty output', () => {
   assert.deepEqual(normalizeRows([]), [])
 })
+
+// ── attributedBody (text column NULL on newer macOS) ─────────────────────────
+{
+  const { blob } = require('./attributed-body.fixture')
+  const base = { rowid: 9, guid: 'g9', date: 700000000000000000, is_from_me: 1, service: 'iMessage', account: null, handle: '+14135550100', chat_guid: 'c', chat_display_name: null, participant_count: 1, chat_participants_concat: '+14135550100' }
+  test('normalizeRow: words stored only in attributedBody are decoded into text', () => {
+    const p = normalizeRow({ ...base, text: null, attributedBody: blob('sent u the pitch list') })
+    assert.equal(p.text, 'sent u the pitch list')
+    assert.equal('attributedBody' in p, false, 'the raw blob must never be part of the payload')
+  })
+  test('normalizeRows: a row with no readable words is dropped', () => {
+    const out = normalizeRows([
+      { ...base, rowid: 1, text: null, attributedBody: blob('￼') },
+      { ...base, rowid: 2, text: null, attributedBody: blob('real words') },
+    ])
+    assert.deepEqual(out.map(r => r.rowid), [2])
+  })
+}
