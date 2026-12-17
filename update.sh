@@ -25,6 +25,20 @@ LOG_PREFIX="$(date -u +%Y-%m-%dT%H:%M:%SZ) update.sh:"
 
 cd "$AGENT_ROOT" || { echo "$LOG_PREFIX cannot cd $AGENT_ROOT"; exit 1; }
 
+# ── timeout shim ───────────────────────────────────────────────────────────
+# macOS ships no `timeout` command (it only arrives with Homebrew coreutils).
+# Without it every `timeout 30 ...` below dies with "command not found", which
+# reads as a failed fetch on every run: the updater can never update.
+# Fall back to gtimeout, then to a perl alarm (perl is always on macOS).
+if ! command -v timeout >/dev/null 2>&1; then
+  if command -v gtimeout >/dev/null 2>&1; then
+    timeout() { gtimeout "$@"; }
+  else
+    timeout() { local secs="$1"; shift; perl -e 'alarm shift; exec @ARGV' "$secs" "$@"; }
+  fi
+fi
+# ── end timeout shim ───────────────────────────────────────────────────────
+
 # Rotate logs to prevent unbounded growth and disk fill
 # Default: rotate when logs exceed 50MB, keep 5 rotated archives
 if [ -x "$AGENT_ROOT/rotate-logs.sh" ]; then

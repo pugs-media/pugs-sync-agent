@@ -468,3 +468,34 @@ test('update.sh watchdog grep: "no webhook POST" matches what scan.js logs in al
     'rename without updating the watchdog grep causes false panic-restarts on personal-message bursts'
   )
 })
+
+// ── timeout shim (macOS has no `timeout` command) ────────────────────────
+// Connor's Mac ran "git fetch failed" every 10 minutes for months because
+// `timeout` was not installed: the updater could never update itself.
+
+function runWithShim(cmd) {
+  const fs = require('fs'), os = require('os')
+  const { spawnSync, execSync } = require('child_process')
+  const src = fs.readFileSync(UPDATE_SH, 'utf8')
+  const m = src.match(/# ── timeout shim[\s\S]*?# ── end timeout shim[^\n]*\n/)
+  assert.ok(m, 'update.sh must carry the timeout shim block')
+  // A PATH with perl and sleep but NO timeout and NO gtimeout.
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'shim-'))
+  for (const tool of ['perl', 'sleep', 'cat']) {
+    fs.symlinkSync(execSync(`command -v ${tool}`, { shell: '/bin/bash' }).toString().trim(), path.join(bin, tool))
+  }
+  return spawnSync('/bin/bash', ['-c', `${m[0]}\n${cmd}`], { env: { PATH: bin }, encoding: 'utf8', timeout: 15000 })
+}
+
+test('update.sh: timeout shim runs the command when no timeout binary exists', () => {
+  const r = runWithShim('out=$(echo ok | timeout 5 cat); echo "got:$out"')
+  assert.equal(r.status, 0, r.stderr)
+  assert.match(r.stdout, /got:ok/)
+})
+
+test('update.sh: timeout shim kills a command that overruns', () => {
+  const started = Date.now()
+  const r = runWithShim('timeout 1 sleep 10; echo "rc:$?"')
+  assert.ok(Date.now() - started < 8000, 'the overrunning command must be killed, not waited for')
+  assert.doesNotMatch(r.stdout, /rc:0/)
+})
