@@ -28,7 +28,7 @@ cd "$AGENT_ROOT" || { echo "$LOG_PREFIX cannot cd $AGENT_ROOT"; exit 1; }
 # ── timeout shim ───────────────────────────────────────────────────────────
 # macOS ships no `timeout` command (it only arrives with Homebrew coreutils).
 # Without it every `timeout 30 ...` below dies with "command not found", which
-# reads as "git fetch failed" on every run: the updater can never update.
+# reads as a failed fetch on every run: the updater can never update.
 # Fall back to gtimeout, then to a perl alarm (perl is always on macOS).
 if ! command -v timeout >/dev/null 2>&1; then
   if command -v gtimeout >/dev/null 2>&1; then
